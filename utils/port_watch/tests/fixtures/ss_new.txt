@@ -1,0 +1,6 @@
+tcp   LISTEN 0      128          0.0.0.0:22        0.0.0.0:*    users:(("sshd",pid=1001,fd=3))
+tcp   LISTEN 0      128             [::]:22           [::]:*    users:(("sshd",pid=1001,fd=4))
+tcp   LISTEN 0      4096       127.0.0.1:631        0.0.0.0:*    users:(("cupsd",pid=1200,fd=7))
+udp   UNCONN 0      0          127.0.0.1:323        0.0.0.0:*    users:(("chronyd",pid=900,fd=5))
+tcp   ESTAB  0      0          192.0.2.5:22    198.51.100.44:51515 users:(("sshd",pid=3000,fd=4))
+tcp   LISTEN 0      5            0.0.0.0:4444      0.0.0.0:*    users:(("nc",pid=6666,fd=3))

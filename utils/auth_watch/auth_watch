@@ -10,13 +10,20 @@
 # result to the DataReel Reporting Agent with --submit (drra submit
 # --hook auth_watch), which sends it to the dashboard. See README.md.
 #
+# Since 1.1 it also looks for attacks on SSH from other addresses:
+# brute force (many attempts from one address), password spraying (many
+# user names from one address), an accepted login from an address that
+# failed before (a guessed password), and an accepted login from an
+# address never seen logging in before. They are DRSM WARNING and ERROR
+# lines and values the dashboard rules alert on.
+#
 # Usage: auth_watch [options]       (auth_watch --help)
 #
 # Needs bash, gawk (awk on RHEL), journalctl or /var/log/secure. Root,
 # or --sudo with sudo rights, to read the logs.
 
 PROGRAM=auth_watch
-VERSION=1.0
+VERSION=1.1
 HOOK_ID=auth_watch
 
 function usage()
@@ -41,8 +48,19 @@ What to read:
                      IPv4 CIDRs or addresses, IPv6 addresses or host
                      names, separated by spaces or commas
 
+Attack checks (remote addresses only):
+  --brute N          an address with N or more failed attempts in one run
+                     is a brute force source (default 10)
+  --spray N          an address trying N or more user names in one run is
+                     a password spray source (default 5)
+  --fail-days N      remember failing addresses N days, for "accepted
+                     after failures" (default 7)
+  --accept-days N    remember addresses with accepted logins N days, for
+                     "first login from a new address" (default 90)
+
 Output:
-  --format F         csv (default) or lines (DRSM lines: values + table)
+  --format F         csv (default), lines (DRSM lines: values + table) or
+                     attackers (CSV, one row per remote address)
   --out FILE         write to FILE instead of stdout
 
 Agent (DataReel Reporting Agent for Linux):
@@ -88,6 +106,10 @@ SUBMIT=0
 NOW=0
 DRRA=""
 DRRA_CONFIG=""
+BRUTE=10
+SPRAY=5
+FAIL_DAYS=7
+ACCEPT_DAYS=90
 
 while [ $# -gt 0 ]; do
     case "${1}" in
@@ -99,6 +121,10 @@ while [ $# -gt 0 ]; do
 	--no-save) SAVE=0 ;;
 	--sudo) SUDO=(sudo -n) ;;
 	--trusted) TRUSTED="${2}"; shift ;;
+	--brute) BRUTE="${2}"; shift ;;
+	--spray) SPRAY="${2}"; shift ;;
+	--fail-days) FAIL_DAYS="${2}"; shift ;;
+	--accept-days) ACCEPT_DAYS="${2}"; shift ;;
 	--format) FORMAT="${2}"; shift ;;
 	--out) OUT="${2}"; shift ;;
 	--submit) SUBMIT=1 ;;
@@ -114,7 +140,10 @@ while [ $# -gt 0 ]; do
 done
 
 case "${SOURCE}" in auto|journal|secure) ;; *) die "--source must be auto, journal or secure" ;; esac
-case "${FORMAT}" in csv|lines) ;; *) die "--format must be csv or lines" ;; esac
+case "${FORMAT}" in csv|lines|attackers) ;; *) die "--format must be csv, lines or attackers" ;; esac
+for n in BRUTE SPRAY FAIL_DAYS ACCEPT_DAYS; do
+    [[ "${!n}" =~ ^[0-9]+$ ]] && [ "${!n}" -gt 0 ] || die "--$(echo ${n} | tr 'A-Z_' 'a-z-') needs a number above 0"
+done
 if [ "${SUBMIT}" == "1" ]; then
     if [ "${DRRA}" == "" ]; then
 	DRRA=$(command -v drra 2> /dev/null || echo /usr/sbin/drra)
@@ -239,6 +268,22 @@ function add(scope, service, event, method, user, src,   k) {
     last[k] = ts
     total[scope "_" event]++
     if (event != "accepted" && scope != "local") srcs[scope, src] = 1
+    if (scope == "remote") {
+	if (event == "accepted") {
+	    acc[src, user] = ts
+	} else {
+	    # One attempt can log invalid_user and failed: count attempts
+	    # as failed + too_many + preauth_closed, and invalid_user only
+	    # when no failed line follows (key-only servers)
+	    if (event == "failed" || event == "too_many" || event == "preauth_closed") att[src]++
+	    if (event == "invalid_user") inv[src]++
+	    if (!((src, user) in tried)) { tried[src, user] = 1; nusers[src]++ }
+	    if (!(src in afirst)) afirst[src] = ts
+	    alast[src] = ts
+	    if (user == "root") root_att++
+	    users_all[user] = 1
+	}
+    }
     nevents++
 }
 BEGIN {
@@ -315,6 +360,15 @@ END {
 	}
 	if (scopes[i] != "local") printf "V\t%s_sources\t%d\n", scopes[i], nsrc[scopes[i]]
     }
+    for (src in afirst) {
+	a = att[src]
+	if (a < inv[src]) a = inv[src]
+	printf "S\t%s\t%d\t%d\t%s\t%s\n", src, a, nusers[src], afirst[src], alast[src]
+    }
+    for (k in acc) { split(k, f, SUBSEP); printf "A\t%s\t%s\t%s\n", f[1], f[2], acc[k] }
+    nu = 0; for (uu in users_all) nu++
+    printf "V\tremote_users_tried\t%d\n", nu
+    printf "V\troot_attempts\t%d\n", root_att
     printf "V\tlines_read\t%d\n", nlines
     printf "V\tevents\t%d\n", nevents
 }' "${RAW}" > "${WORK}/parsed" || die "awk failed (gawk is needed)"
@@ -324,10 +378,81 @@ grep '^E' "${WORK}/parsed" | sort -t "$(printf '\t')" -k2,2n -k3,3nr | cut -f3- 
 grep '^V' "${WORK}/parsed" | cut -f2- > "${WORK}/values"
 function value() { awk -F '\t' -v n="${1}" '$1 == n { print $2 }' "${WORK}/values"; }
 
+# Attack checks. attackers: source, attempts, users, first, last, kind
+grep '^S' "${WORK}/parsed" | cut -f2- | sort -t "$(printf '\t')" -k2,2nr > "${WORK}/sources"
+grep '^A' "${WORK}/parsed" | cut -f2- > "${WORK}/accepts"
+HISTORY="${STATE_FILE%.state}.history"
+NOW_EPOCH=$(date +%s)
+: > "${WORK}/history_old"
+if [ "${INPUT}" == "" ] && [ -f "${HISTORY}" ]; then
+    # F <address> <epoch> (failed), A <address> <epoch> (accepted)
+    awk -v now="${NOW_EPOCH}" -v fd="${FAIL_DAYS}" -v ad="${ACCEPT_DAYS}" \
+	'($1 == "F" && now - $3 < fd * 86400) || ($1 == "A" && now - $3 < ad * 86400)' "${HISTORY}" > "${WORK}/history_old"
+fi
+awk -F '\t' -v brute="${BRUTE}" -v spray="${SPRAY}" -v hist="${WORK}/history_old" \
+    -v accepts="${WORK}/accepts" -v have_hist="$( [ -s "${WORK}/history_old" ] && echo 1 || echo 0)" '
+BEGIN {
+    while ((getline l < hist) > 0) {
+	split(l, h, " ")
+	if (h[1] == "F") failed_before[h[2]] = 1
+	if (h[1] == "A") accepted_before[h[2]] = 1
+    }
+}
+{
+    kind = ""
+    if ($2 >= brute) kind = "brute_force"
+    if ($3 >= spray) kind = (kind == "" ? "password_spray" : kind "+password_spray")
+    failed_now[$1] = $2
+    print $0 "\t" kind > "/dev/stdout"
+    if (kind ~ /brute/) nb++
+    if (kind ~ /spray/) ns++
+    if ($2 > top_n) { top_n = $2; top = $1 }
+    total += $2
+}
+END {
+    while ((getline l < accepts) > 0) {
+	split(l, a, "\t")
+	src = a[1]
+	if ((src in failed_now) || (src in failed_before)) {
+	    n = (src in failed_now) ? failed_now[src] : 0
+	    printf "ALERT\tERROR - accepted login for %s from %s at %s after failed attempts from that address (%d in this run%s)\n", a[2], src, a[3], n, (src in failed_before) ? ", more in the last days" : "" > "/dev/stderr"
+	    saf++
+	}
+	if (have_hist && !(src in accepted_before) && !(src in seen_new)) {
+	    seen_new[src] = 1
+	    printf "ALERT\tWARNING - first accepted login from %s (user %s at %s): no login from that address in the last days\n", src, a[2], a[3] > "/dev/stderr"
+	    nn++
+	}
+    }
+    printf "V\tremote_attempts\t%d\n", total > "/dev/stderr"
+    printf "V\tremote_top_source\t%s\n", (top == "" ? "none" : top) > "/dev/stderr"
+    printf "V\tremote_top_source_attempts\t%d\n", top_n > "/dev/stderr"
+    printf "V\tbruteforce_sources\t%d\n", nb > "/dev/stderr"
+    printf "V\tspray_sources\t%d\n", ns > "/dev/stderr"
+    printf "V\tsuccess_after_failure\t%d\n", saf > "/dev/stderr"
+    printf "V\tnew_accept_sources\t%d\n", nn > "/dev/stderr"
+}' "${WORK}/sources" > "${WORK}/attackers" 2> "${WORK}/attack_values"
+grep '^V' "${WORK}/attack_values" | cut -f2- >> "${WORK}/values"
+grep '^ALERT' "${WORK}/attack_values" | cut -f2- > "${WORK}/alerts"
+# Brute force and spray sources, the 10 busiest
+awk -F '\t' '$6 != "" { n++; if (n <= 10) printf "WARNING - %s from %s: %d failed attempts, %d user names, %s to %s\n", $6, $1, $2, $3, $4, $5 }' \
+    "${WORK}/attackers" >> "${WORK}/alerts"
+# The new history: this run's failing and accepted addresses, plus the kept ones
+{
+    cat "${WORK}/history_old"
+    cut -f1 "${WORK}/sources" | awk -v t="${NOW_EPOCH}" '{ print "F " $1 " " t }'
+    cut -f1 "${WORK}/accepts" | sort -u | awk -v t="${NOW_EPOCH}" '{ print "A " $1 " " t }'
+} | awk '{ k = $1 " " $2; if (!(k in t) || $3 > t[k]) t[k] = $3 } END { for (k in t) print k " " t[k] }' > "${WORK}/history_new"
+
 # $1 == format, $2 == output file
 function write_output()
 {
     local first last
+    if [ "${1}" == "attackers" ]; then
+	echo "source,attempts,users,first,last,kind" > "${2}"
+	tr '\t' ',' < "${WORK}/attackers" >> "${2}"
+	return
+    fi
     if [ "${1}" == "csv" ]; then
 	echo "scope,service,event,method,user,source,count,first,last" > "${2}"
 	awk -F '\t' '{ split($2, f, "|"); printf "%s,%s,%s,%s,%s,%s,%s,%s,%s\n", f[1], f[2], f[3], f[4], f[5], f[6], $1, $3, $4 }' \
@@ -340,7 +465,10 @@ function write_output()
 	echo "INFO - ${PROGRAM} ${VERSION} on $(hostname -s): $(value remote_failed) remote failed logins," \
 	    "$(value remote_invalid_user) invalid users from $(value remote_sources) sources," \
 	    "$(value remote_accepted) remote logins accepted; $(value localhost_failed) localhost and" \
-	    "$(value local_failed) local failures not counted as remote (${SOURCE})"
+	    "$(value local_failed) local failures not counted as remote (${SOURCE});" \
+	    "brute force sources $(value bruteforce_sources), spray sources $(value spray_sources)," \
+	    "accepted after failures $(value success_after_failure)"
+	cat "${WORK}/alerts"
 	while IFS=$'\t' read -r n v; do echo "DETAIL ${n}=${v}"; done < "${WORK}/values"
 	echo "DETAIL source=${SOURCE}"
 	echo "DETAIL first_event=${first:-none}"
@@ -375,5 +503,7 @@ if [ "${SAVE}" == "1" ]; then
     mkdir -p "$(dirname "${STATE_FILE}")" && chmod 700 "$(dirname "${STATE_FILE}")" 2> /dev/null
     cp "${NEW_STATE}" "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "${STATE_FILE}" \
 	|| die "cannot save the position in ${STATE_FILE}"
+    cp "${WORK}/history_new" "${HISTORY}.tmp" && chmod 600 "${HISTORY}.tmp" && mv "${HISTORY}.tmp" "${HISTORY}" \
+	|| die "cannot save the address history in ${HISTORY}"
 fi
 exit 0

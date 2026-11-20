@@ -40,6 +40,26 @@ dashboard rules use: `<scope>_<event>` counts (`remote_failed`,
 `local_failed`, `local_accepted`), `<scope>_sources` (addresses with a
 failure), `lines_read`, `events`, `first_event`, `last_event`.
 
+## Attacks on SSH (1.1)
+
+For addresses in the `remote` scope auth_watch also looks for attacks:
+
+| Check | Value | Dashboard |
+|-------|-------|-----------|
+| Brute force: an address with `--brute` (10) or more failed attempts in one run | `bruteforce_sources` | warning, with a `WARNING -` line per address |
+| Password spray: an address trying `--spray` (5) or more user names in one run | `spray_sources` | warning |
+| An accepted login from an address that failed in this run or in the last `--fail-days` (7) days: a guessed password or key | `success_after_failure` | error, with an `ERROR -` line naming the user and address |
+| The first accepted login from an address not seen logging in for `--accept-days` (90) days | `new_accept_sources` | warning |
+
+Also `remote_attempts`, `remote_top_source`, `remote_top_source_attempts`, `remote_users_tried` and `root_attempts`. `--format attackers` lists every remote address with its attempts, user names, first and last time and kind (brute_force, password_spray). The addresses are remembered in `<state>.history` (mode 600); the first run has no history, so it reports no new addresses.
+
+An internet-facing SSH service (a cloud server) sees failed logins all day. Warnings on every failure can be too many there: set the host's rules to the attack values only, for example
+
+```
+uploads_auth_watch_WARN_IF="bruteforce_sources > 0 or spray_sources > 0 or new_accept_sources > 0"
+uploads_auth_watch_CRIT_IF="success_after_failure > 0"
+```
+
 ## Where it starts
 
 The position is saved in `/var/lib/drra_utils/auth_watch.state` (root)
@@ -56,7 +76,8 @@ alone, `--input FILE` parses a saved log without any position.
 ```
 auth_watch [--source auto|journal|secure] [--log FILE] [--input FILE]
            [--since TIME] [--state FILE] [--no-save] [--sudo]
-           [--trusted LIST] [--format csv|lines] [--out FILE]
+           [--trusted LIST] [--brute N] [--spray N] [--fail-days N]
+           [--accept-days N] [--format csv|lines|attackers] [--out FILE]
            [--submit [--now] [--hook ID] [--drra PATH] [--drra-config INI]]
 ```
 
@@ -79,9 +100,10 @@ drra uploads
 
 The cron file runs it every 15 minutes, and the agent sends it with its
 next report. The manifest (`FORMAT=drsm-lines`, `DISPLAY=table`) warns
-when `remote_failed`, `remote_invalid_user` or `remote_too_many` is
-above 0, raises an error at 50 remote failures, and warns when the data
-is over 2 hours old. Only remote values are in the rules: localhost and
+when `remote_failed`, `remote_invalid_user`, `remote_too_many`,
+`bruteforce_sources`, `spray_sources` or `new_accept_sources` is above
+0, raises an error at 50 remote failures or any `success_after_failure`,
+and warns when the data is over 2 hours old. Only remote values are in the rules: localhost and
 local failures show in the table but do not alert. Change the rules for
 one host with `uploads_auth_watch_WARN_IF=...` in its DRSM host file.
 

@@ -9,7 +9,8 @@ dashboard. They use the agent's hook uploads (`drra submit`,
 
 | Util | What it reports |
 |------|-----------------|
-| [auth_watch](auth_watch/README.md) | Failed and accepted logins since the last run, remote apart from the host's own |
+| [auth_watch](auth_watch/README.md) | Failed and accepted logins since the last run, remote apart from the host's own; SSH attacks: brute force, password spraying, an accepted login after failures, a login from a new address |
+| [port_watch](port_watch/README.md) | Port scans from the packets the firewall denied, and new listening ports compared with the accepted list |
 
 ## Download
 

@@ -89,6 +89,40 @@ reject "rotated file not read twice" "${T}/p3.csv" "invalid_user"
 "${AW}" --log "${LOG}" --state "${T}/s.state" --out "${T}/p4.csv"
 if [ "$(wc -l < "${T}/p4.csv")" == "1" ]; then pass "--out, nothing new"; else fail "--out run read old lines"; fi
 
+# Attacks (1.1): brute force, password spray, accepted after failures
+"${AW}" --input "${FIX}/secure_attack.log" --format lines > "${T}/atk.lines"
+expect "brute force source" "${T}/atk.lines" "WARNING - brute_force+password_spray from 203.0.113.50: 12 failed attempts, 8 user names"
+expect "bruteforce_sources" "${T}/atk.lines" "DETAIL bruteforce_sources=1"
+expect "spray_sources" "${T}/atk.lines" "DETAIL spray_sources=1"
+expect "accepted after failures" "${T}/atk.lines" "ERROR - accepted login for deploy from 198.51.100.77 at Nov 18 03:20:30 after failed attempts from that address (7 in this run)"
+expect "success_after_failure" "${T}/atk.lines" "DETAIL success_after_failure=1"
+expect "root attempts" "${T}/atk.lines" "DETAIL root_attempts=6"
+expect "top source" "${T}/atk.lines" "DETAIL remote_top_source=203.0.113.50"
+reject "key login of 192.0.2.10 not an alert" "${T}/atk.lines" "from 192.0.2.10 at"
+"${AW}" --input "${FIX}/secure_attack.log" --format attackers > "${T}/atk.csv"
+expect "attackers header" "${T}/atk.csv" "source,attempts,users,first,last,kind"
+expect "attackers row" "${T}/atk.csv" "203.0.113.50,12,8,Nov 18 03:00:00,Nov 18 03:00:56,brute_force+password_spray"
+"${AW}" --input "${FIX}/secure_attack.log" --format lines --brute 20 --spray 9 > "${T}/atk2.lines"
+expect "--brute and --spray limits" "${T}/atk2.lines" "DETAIL bruteforce_sources=0"
+"${AW}" --input "${FIX}/secure_attack.log" --brute x > /dev/null 2> "${T}/atk3.err"
+expect "--brute needs a number" "${T}/atk3.err" "--brute needs a number above 0"
+
+# Address history across runs: failures remembered, a new login address
+H="${T}/hist"; mkdir -p "${H}"
+grep -E "203.0.113.50|192.0.2.10" "${FIX}/secure_attack.log" > "${H}/secure"
+"${AW}" --source secure --log "${H}/secure" --state "${H}/aw.state" --format lines > "${H}/run1"
+expect "first run: no new-address alert" "${H}/run1" "DETAIL new_accept_sources=0"
+expect "history saved" "${H}/aw.history" "F 203.0.113.50 "
+echo "Nov 18 09:00:00 cloud1 sshd[3500]: Accepted password for admin from 203.0.113.50 port 44000 ssh2" >> "${H}/secure"
+echo "Nov 18 09:05:00 cloud1 sshd[3501]: Accepted publickey for owner from 198.51.100.200 port 44001 ssh2" >> "${H}/secure"
+"${AW}" --source secure --log "${H}/secure" --state "${H}/aw.state" --format lines > "${H}/run2"
+expect "accepted after earlier failures" "${H}/run2" "ERROR - accepted login for admin from 203.0.113.50 at Nov 18 09:00:00 after failed attempts from that address (0 in this run, more in the last days)"
+expect "new login address" "${H}/run2" "WARNING - first accepted login from 198.51.100.200"
+expect "new_accept_sources" "${H}/run2" "DETAIL new_accept_sources=2"
+"${AW}" --source secure --log "${H}/secure" --state "${H}/aw.state" --format lines > "${H}/run3"
+expect "nothing new, no alerts" "${H}/run3" "DETAIL success_after_failure=0"
+if [ "$(stat -c %a "${H}/aw.history")" == "600" ]; then pass "history mode 600"; else fail "history mode $(stat -c %a "${H}/aw.history")"; fi
+
 # --submit through the agent to hook.php, then the DRSM probe
 DRRA="${TOPdir}/drra"
 if [ ! -x "${DRRA}" ] || ! command -v php > /dev/null || ! command -v curl > /dev/null; then
