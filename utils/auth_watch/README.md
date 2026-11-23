@@ -48,7 +48,7 @@ For addresses in the `remote` scope auth_watch also looks for attacks:
 |-------|-------|-----------|
 | Brute force: an address with `--brute` (10) or more failed attempts in one run | `bruteforce_sources` | warning, with a `WARNING -` line per address |
 | Password spray: an address trying `--spray` (5) or more user names in one run | `spray_sources` | warning |
-| An accepted login from an address that failed in this run or in the last `--fail-days` (7) days: a guessed password or key | `success_after_failure` | error, with an `ERROR -` line naming the user and address |
+| A password login from an address that failed in this run or in the last `--fail-days` (7) days and had no accepted login before: a guessed password. Key logins, and logins from an address seen logging in within `--accept-days`, are not counted (since 1.1.1), so the owner's typos and keys tried in turn are not errors | `success_after_failure` | error, with an `ERROR -` line naming the user and address |
 | The first accepted login from an address not seen logging in for `--accept-days` (90) days | `new_accept_sources` | warning |
 
 Also `remote_attempts`, `remote_top_source`, `remote_top_source_attempts`, `remote_users_tried` and `root_attempts`. `--format attackers` lists every remote address with its attempts, user names, first and last time and kind (brute_force, password_spray). The addresses are remembered in `<state>.history` (mode 600); the first run has no history, so it reports no new addresses.

@@ -23,7 +23,7 @@
 # or --sudo with sudo rights, to read the logs.
 
 PROGRAM=auth_watch
-VERSION=1.1
+VERSION=1.1.1
 HOOK_ID=auth_watch
 
 function usage()
@@ -271,6 +271,8 @@ function add(scope, service, event, method, user, src,   k) {
     if (scope == "remote") {
 	if (event == "accepted") {
 	    acc[src, user] = ts
+	    # A password login can follow guessed passwords, a key cannot
+	    if (method ~ /^(password|keyboard-interactive)/) accpw[src, user] = 1
 	} else {
 	    # One attempt can log invalid_user and failed: count attempts
 	    # as failed + too_many + preauth_closed, and invalid_user only
@@ -365,7 +367,7 @@ END {
 	if (a < inv[src]) a = inv[src]
 	printf "S\t%s\t%d\t%d\t%s\t%s\n", src, a, nusers[src], afirst[src], alast[src]
     }
-    for (k in acc) { split(k, f, SUBSEP); printf "A\t%s\t%s\t%s\n", f[1], f[2], acc[k] }
+    for (k in acc) { split(k, f, SUBSEP); printf "A\t%s\t%s\t%s\t%s\n", f[1], f[2], acc[k], ((k in accpw) ? "password" : "key") }
     nu = 0; for (uu in users_all) nu++
     printf "V\tremote_users_tried\t%d\n", nu
     printf "V\troot_attempts\t%d\n", root_att
@@ -413,7 +415,11 @@ END {
     while ((getline l < accepts) > 0) {
 	split(l, a, "\t")
 	src = a[1]
-	if ((src in failed_now) || (src in failed_before)) {
+	# A guessed password: a password login from an address that failed
+	# and that never logged in before. A key login cannot be guessed,
+	# and failures from an address that logs in are the owner'"'"'s typos
+	# or keys tried in turn, so those are not alerts.
+	if (((src in failed_now) || (src in failed_before)) && a[4] == "password" && !(src in accepted_before)) {
 	    n = (src in failed_now) ? failed_now[src] : 0
 	    printf "ALERT\tERROR - accepted login for %s from %s at %s after failed attempts from that address (%d in this run%s)\n", a[2], src, a[3], n, (src in failed_before) ? ", more in the last days" : "" > "/dev/stderr"
 	    saf++

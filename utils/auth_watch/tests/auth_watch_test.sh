@@ -123,6 +123,27 @@ expect "new_accept_sources" "${H}/run2" "DETAIL new_accept_sources=2"
 expect "nothing new, no alerts" "${H}/run3" "DETAIL success_after_failure=0"
 if [ "$(stat -c %a "${H}/aw.history")" == "600" ]; then pass "history mode 600"; else fail "history mode $(stat -c %a "${H}/aw.history")"; fi
 
+# The owner's logins are not "accepted after failures" (1.1.1): a key
+# login, or a login from an address that logged in before
+O="${T}/owner"; mkdir -p "${O}"
+cat > "${O}/secure" <<'LOG'
+Nov 19 10:00:00 cloud1 sshd[4000]: Accepted publickey for git from 198.51.100.9 port 45000 ssh2: ED25519 SHA256:k
+Nov 19 10:01:00 cloud1 sshd[4001]: Connection closed by authenticating user git 198.51.100.8 port 45001 [preauth]
+Nov 19 10:01:05 cloud1 sshd[4002]: Accepted publickey for git from 198.51.100.8 port 45002 ssh2: ED25519 SHA256:k
+LOG
+"${AW}" --source secure --log "${O}/secure" --state "${O}/aw.state" --format lines > "${O}/run1"
+reject "key login after a failure this run" "${O}/run1" "ERROR - accepted login"
+expect "key login: success_after_failure 0" "${O}/run1" "DETAIL success_after_failure=0"
+cat >> "${O}/secure" <<'LOG'
+Nov 19 11:00:00 cloud1 sshd[4010]: Failed password for datareel from 198.51.100.9 port 45010 ssh2
+Nov 19 11:00:05 cloud1 sshd[4011]: Accepted password for datareel from 198.51.100.9 port 45011 ssh2
+Nov 19 11:05:00 cloud1 sshd[4012]: Accepted publickey for datareel from 198.51.100.8 port 45012 ssh2: ED25519 SHA256:k
+LOG
+"${AW}" --source secure --log "${O}/secure" --state "${O}/aw.state" --format lines > "${O}/run2"
+reject "password typo from a known address" "${O}/run2" "ERROR - accepted login for datareel from 198.51.100.9"
+reject "key login after earlier failures" "${O}/run2" "ERROR - accepted login for datareel from 198.51.100.8"
+expect "owner logins: success_after_failure 0" "${O}/run2" "DETAIL success_after_failure=0"
+
 # --submit through the agent to hook.php, then the DRSM probe
 DRRA="${TOPdir}/drra"
 if [ ! -x "${DRRA}" ] || ! command -v php > /dev/null || ! command -v curl > /dev/null; then
